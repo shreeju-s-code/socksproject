@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_blue_classic/flutter_blue_classic.dart';
@@ -9,9 +8,12 @@ import 'package:http/http.dart' as http;
 import 'package:permission_handler/permission_handler.dart';
 import 'package:socksproject/constants/bluetooth_popup.dart';
 import 'package:socksproject/constants/size_config.dart';
-import 'package:socksproject/screens/temp_graph_page.dart';
+import 'package:socksproject/screens/force_graph.dart';
+import 'package:socksproject/screens/temp_graph_screen.dart';
 import 'package:socksproject/widgets/force_temp.dart';
+import 'package:socksproject/widgets/ip_repository.dart';
 import 'package:socksproject/widgets/temparature.dart';
+import 'package:socksproject/widgets/thresh_hold.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -25,6 +27,8 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isConnecting = false;
   bool _isConnected = false;
   BluetoothDevice? _connectedDevice;
+  bool isServerConnecting = false;
+  bool isServerConnected = false;
 
   // 👇 ADD: Sensor data variables
   String force1 = "0";
@@ -34,11 +38,13 @@ class _HomeScreenState extends State<HomeScreen> {
   String temp1 = "0";
   String temp2 = "0";
   String temp3 = "0";
+  String analysisResult = "0";
 
   // 👇 ADD: Connection and data stream variables
   BluetoothConnection? _connection;
   StreamSubscription<Uint8List>? _dataSubscription;
   Timer? _connectionCheckTimer;
+  final _forceController = StreamController<List<double>>.broadcast();
 
   @override
   void initState() {
@@ -49,8 +55,10 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     _dataSubscription?.cancel();
+    //  _beepTimer?.cancel();
     _connectionCheckTimer?.cancel();
     _connection?.dispose();
+    _forceController.close();
     super.dispose();
   }
 
@@ -83,6 +91,13 @@ class _HomeScreenState extends State<HomeScreen> {
           final received = String.fromCharCodes(data).trim();
           debugPrint('📥 $received');
           _parseIncomingData(received);
+          /* after parsing, push the new set */
+          _forceController.add([
+            double.parse(force1),
+            double.parse(force2),
+            double.parse(force3),
+            double.parse(force4),
+          ]);
         },
         onError: (Object e) {
           debugPrint('❌ stream error: $e');
@@ -144,13 +159,23 @@ class _HomeScreenState extends State<HomeScreen> {
             temp3 = values[6].trim();
           });
 
+          final f1 = double.tryParse(force1) ?? 0;
+          final f2 = double.tryParse(force2) ?? 0;
+          final f3 = double.tryParse(force3) ?? 0;
+          final f4 = double.tryParse(force4) ?? 0;
+          final t1 = double.tryParse(temp1) ?? 0;
+          final t2 = double.tryParse(temp2) ?? 0;
+          final t3 = double.tryParse(temp3) ?? 0;
+
+          checkValues(f1, f2, f3, f4, t1, t2, t3);
+
           debugPrint(
             '📊 Updated all values: F1:$force1, F2:$force2, F3:$force3, F4:$force4, T1:$temp1, T2:$temp2, T3:$temp3',
           );
-          _showSnackBar(
-            'Updated all values: F1:$force1, F2:$force2, F3:$force3, F4:$force4, T1:$temp1, T2:$temp2, T3:$temp3',
-            Colors.pink,
-          );
+          // _showSnackBar(
+          //   'Updated all values: F1:$force1, F2:$force2, F3:$force3, F4:$force4, T1:$temp1, T2:$temp2, T3:$temp3',
+          //   Colors.pink,
+          // );
         } else {
           debugPrint('⚠️ Incomplete data received: ${values.length} values');
         }
@@ -239,9 +264,34 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _analyzeData() async {
+    final ip = IpRepository().ip; // ← single source of truth
+    if (ip.isEmpty) {
+      AlertDialog(
+        content: Text("No IP configured"),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.pop(context);
+            },
+            child: Text("Ok"),
+          ),
+        ],
+      );
+      return;
+    }
+
+    setState(() {
+      isServerConnected = true;
+    });
+
+    final base = ip.startsWith('http') ? ip : 'http://$ip';
+    final saveUrl = Uri.parse('$base/socks_backend/saveData.php');
+    final getUrl = Uri.parse('$base/socks_backend/getResult.php');
     try {
       // 1. Send data to saveData.php
-      final saveUrl = Uri.parse("http://YOUR_SERVER_IP/saveData.php");
+      // final saveUrl = Uri.parse(
+      //   "http://192.168.1.8/socks_backend/saveData.php", //192.168.1.8
+      // );
       final response = await http.post(
         saveUrl,
         headers: {"Content-Type": "application/json"},
@@ -255,16 +305,21 @@ class _HomeScreenState extends State<HomeScreen> {
           "temp3": double.tryParse(temp3) ?? 0,
         }),
       );
-
+      setState(() {
+        isServerConnecting = true;
+      });
       if (response.statusCode == 200) {
         debugPrint("✅ Data sent: ${response.body}");
+        _showSnackBar("Data has been sent", Colors.green);
       } else {
         _showSnackBar("Failed to send data", Colors.red);
         return;
       }
 
       // 2. Fetch analyzed result
-      final getUrl = Uri.parse("http://YOUR_SERVER_IP/getData.php");
+      // final getUrl = Uri.parse(
+      //   "http://192.168.1.8/socks_backend/getResult.php", //192.168.1.8
+      // );
       final getResponse = await http.get(getUrl);
 
       if (getResponse.statusCode == 200) {
@@ -272,7 +327,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
         if (result["success"] == true) {
           final data = result["data"];
-          final analysisResult = data["result"];
+
+          setState(() {
+            analysisResult = data["result"];
+          });
 
           _showSnackBar("Analysis: $analysisResult", Colors.green);
         } else {
@@ -500,16 +558,18 @@ class _HomeScreenState extends State<HomeScreen> {
               height: height * 0.05,
               child: ElevatedButton(
                 onPressed: () {
-                  // Navigator.push(
-                  //   context,
-                  //   MaterialPageRoute(
-                  //     builder: (builder) => TempGraphPage(
-                  //       temp1: double.parse(temp1),
-                  //       temp2: double.parse(temp2),
-                  //       temp3: double.parse(temp3),
-                  //     ),
-                  //   ),
-                  // );
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (builder) => ForceGraph(
+                        force1: double.parse(force1),
+                        force2: double.parse(force2),
+                        force3: double.parse(force3),
+                        force4: double.parse(force4),
+                        forceStream: _forceController.stream, // <-- live feed
+                      ),
+                    ),
+                  );
                 },
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color.fromARGB(255, 50, 163, 54),
@@ -518,7 +578,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 child: Text(
-                  "Grap Plot",
+                  "Graph Plot",
                   style: TextStyle(color: Colors.white, fontSize: 20),
                 ),
               ),
@@ -652,6 +712,36 @@ class _HomeScreenState extends State<HomeScreen> {
               width: double.infinity,
               height: height * 0.05,
               child: ElevatedButton(
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (builder) => TempGraphPage(
+                        temp1: double.parse(temp1),
+                        temp2: double.parse(temp2),
+                        temp3: double.parse(temp3),
+                        forceStream: _forceController.stream,
+                      ),
+                    ),
+                  );
+                },
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color.fromARGB(255, 50, 163, 54),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                ),
+                child: Text(
+                  "Graph Plot",
+                  style: TextStyle(color: Colors.white, fontSize: 20),
+                ),
+              ),
+            ),
+            SizedBox(height: height * 0.02),
+            SizedBox(
+              width: double.infinity,
+              height: height * 0.05,
+              child: ElevatedButton(
                 onPressed: _analyzeData,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color.fromARGB(255, 50, 163, 54),
@@ -662,6 +752,27 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: Text(
                   "Analyze",
                   style: TextStyle(color: Colors.white, fontSize: 20),
+                ),
+              ),
+            ),
+            SizedBox(height: height * 0.01),
+            Expanded(
+              child: Container(
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.black, width: 2),
+                ),
+                child: Center(
+                  child: isServerConnecting
+                      ? Text(analysisResult, style: TextStyle(fontSize: 30))
+                      : isServerConnected
+                      ? Text("Connecting", style: TextStyle(fontSize: 30))
+                      : Text(
+                          "Server not connected",
+                          style: TextStyle(fontSize: 30),
+                        ),
                 ),
               ),
             ),
